@@ -1,18 +1,57 @@
 name: Nightly DEBs
 
 on:
-  pull_request:
+  push:
     branches: [main]
-    types: [closed]
 
 permissions:
   contents: read
 
 jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      merged: ${{ steps.pr.outputs.merged }}
+    steps:
+      - name: Check whether this main commit merged a pull request
+        id: pr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+            jq -r --arg sha "$GITHUB_SHA" \
+              '"merged=\(any(.[]; .base.ref == "main" and .merged_at != null and .merge_commit_sha == $sha))"' >> "$GITHUB_OUTPUT"
+
   build:
-    if: github.event.pull_request.merged == true
+    needs: merge
+    if: needs.merge.outputs.merged == 'true'
     uses: ./.github/workflows/pkg-build.yml
     with:
       package-format: deb
       build-images: false
       deb-revision: 1+nightly.${{ github.run_number }}.g${{ github.sha }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-nightly-debs
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-deb-*
+          path: packages
+      - name: Update public nightly downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash pkg/publish-nightly.sh packages

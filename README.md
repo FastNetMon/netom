@@ -46,7 +46,8 @@ to build or update it.
 
 For DEB/RPM packages, multi-architecture containers, and the release workflow,
 see [Releases](docs/releases.md).
-You can also [download a nightly DEB](docs/releases.md#download-a-nightly-deb) for a pull request merged into `main`.
+Download the latest tested nightly DEB for [amd64](https://github.com/FastNetMon/netom/releases/download/nightly/netom-nightly-amd64.deb)
+or [arm64](https://github.com/FastNetMon/netom/releases/download/nightly/netom-nightly-arm64.deb).
 
 > `Netom` is under active development and features are added regularly.
 > The APIs, the configuration and the `Roto` syntax may change between
