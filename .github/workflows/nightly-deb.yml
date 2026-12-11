@@ -1,0 +1,18 @@
+name: Nightly DEBs
+
+on:
+  pull_request:
+    branches: [main]
+    types: [closed]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.pull_request.merged == true
+    uses: ./.github/workflows/pkg-build.yml
+    with:
+      package-format: deb
+      build-images: false
+      deb-revision: 1+nightly.${{ github.run_number }}.g${{ github.sha }}

@@ -14,6 +14,21 @@ includes supported major releases, including security maintenance: 8 through
 2029, 9 through 2032, and 10 through 2035. See the
 [AlmaLinux lifecycle](https://wiki.almalinux.org/release-notes/).
 
+## Download a nightly DEB
+
+Each pull request merged into `main` builds DEBs for amd64 and arm64. The
+Debian revision includes the workflow run number and the commit SHA.
+Sign in to GitHub and open [Nightly DEBs](https://github.com/FastNetMon/netom/actions/workflows/nightly-deb.yml).
+Select the successful run for the merge. Under **Artifacts**, download
+`package-deb-amd64` or `package-deb-arm64` and unzip it to get the `.deb`.
+
+With the GitHub CLI, substitute the run ID from the run's URL and your
+architecture in this command.
+
+```sh
+gh run download RUN_ID --repo FastNetMon/netom --name package-deb-amd64
+```
+
 ## Build once, test across distributions
 
 `pkg/targets.toml` is the platform inventory and pins the release Rust and
