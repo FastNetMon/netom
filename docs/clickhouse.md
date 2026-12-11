@@ -43,6 +43,97 @@ original configuration. Credentials are not stored in the manifest. All config
 changes currently require a restart; Reconfigure logs a warning and retains the
 active configuration.
 
+## Mutual TLS
+
+Use the ClickHouse **HTTPS** listener (typically port 8443). For a self-managed
+ClickHouse user authenticated by certificate, set these values in the existing
+target. The example assumes the client certificate has the common name
+`netom-collector` and the server certificate covers `clickhouse.example.org`.
+
+```toml
+# In [targets.history]
+endpoint = "https://clickhouse.example.org:8443"
+username = "netom_writer"
+
+[targets.history.tls]
+ca_file = "/etc/netom/tls/server-ca.pem"
+cert_file = "/etc/netom/tls/client-chain.pem"
+key_file = "/etc/netom/tls/client.key"
+certificate_auth = true
+```
+
+On the ClickHouse host, configure the HTTPS listener in
+`/etc/clickhouse-server/config.d/https.xml`. The server presents its own
+certificate chain and trusts the CA that issued Netom's client certificate.
+Strict verification requires a client certificate from every client using
+the server TLS configuration. Account for other clients before enabling it.
+
+```xml
+<clickhouse>
+  <https_port>8443</https_port>
+  <openSSL>
+    <server>
+      <certificateFile>/etc/clickhouse-server/tls/server-chain.pem</certificateFile>
+      <privateKeyFile>/etc/clickhouse-server/tls/server.key</privateKeyFile>
+      <caConfig>/etc/clickhouse-server/tls/client-ca.pem</caConfig>
+      <loadDefaultCAFile>false</loadDefaultCAFile>
+      <verificationMode>strict</verificationMode>
+    </server>
+  </openSSL>
+</clickhouse>
+```
+
+After creating `netom.events`, an administrator can grant the exporter access
+with the following SQL.
+
+```sql
+CREATE USER netom_writer IDENTIFIED WITH ssl_certificate CN 'netom-collector';
+GRANT SELECT, INSERT, SHOW TABLES, SHOW COLUMNS ON netom.events TO netom_writer;
+```
+
+With `certificate_auth = true`, Netom sends `X-ClickHouse-User` and
+`X-ClickHouse-SSL-Certificate-Auth: on` on every request. Omit `password_file`
+in this mode. If a proxy or HTTPS listener requires mTLS and ClickHouse uses
+a password, omit `certificate_auth` (default `false`) and set `username` and
+`password_file` on the target. [ClickHouse certificate authentication guide](https://clickhouse.com/docs/concepts/features/security/ssl-user-auth)
+
+Supply the client chain in PEM format, leaf first, and its matching unencrypted
+PEM private key. Restrict key access to the service account and administrators.
+`ca_file` accepts one or more trusted server CA certificates and replaces the
+built-in roots for this target. Omit it to use the built-in public roots. The
+endpoint hostname is verified in both cases. A `tls` table containing only
+`ca_file` also works for server-authenticated HTTPS with a private CA.
+
+Restart Netom after rotating the CA bundle, client certificate or private key. Rotation at the same
+endpoint preserves the spool binding. When migrating from HTTP to HTTPS, drain
+the old spool first and configure a new spool directory for the HTTPS endpoint.
+
+### Verify the connection
+
+Run this read-only check from the Netom host as the service account. A
+successful response prints `netom_writer`, confirming that ClickHouse accepted
+the client certificate for the intended account.
+
+```sh
+curl --noproxy '*' --fail --silent --show-error \
+  --cacert /etc/netom/tls/server-ca.pem \
+  --cert /etc/netom/tls/client-chain.pem --key /etc/netom/tls/client.key \
+  -H 'X-ClickHouse-User: netom_writer' \
+  -H 'X-ClickHouse-SSL-Certificate-Auth: on' \
+  --data-binary 'SELECT currentUser()' https://clickhouse.example.org:8443/
+```
+
+| Symptom | What to check |
+|---|---|
+| Netom logs `ClickHouse startup failed` | The target validates its local settings and reads the PEM files before opening the spool. Use an HTTPS endpoint, supply both client files, and check read permissions and the certificate/key pair. Restart after correcting the files. |
+| TLS reports an unknown issuer or hostname mismatch | Check the server chain, Netom's `ca_file`, and the endpoint name against the server certificate's subject alternative names. |
+| The server rejects the client certificate during the handshake | Check the client chain and expiry, and confirm that the server trusts its issuing CA. |
+| TLS succeeds but ClickHouse rejects the login or query | Check the target's `username`, the account's certificate common-name mapping or password, and its grants on the configured database and table. |
+
+For remote TLS or login failures the uploader retains sealed batches, marks
+the target unhealthy and retries with backoff up to 30 seconds. After fixing
+the server, watch the insert count rise and pending spool bytes fall.
+
 ## Capture and identity
 
 Attach to `bmp-in` to observe its parsed output before RIB filtering/mutation;
@@ -197,7 +288,21 @@ The latter creates a uniquely named table in an existing `netom_test` database,
 tests binary fields and same-token retries, then drops only that test table on
 success. Failure leaves its table available for inspection.
 
+To run the same tests over mTLS, set `NETOM_CLICKHOUSE_TEST_CONFIG` to a TOML
+file with top-level `endpoint`, `username`, optional `password_file`, and a
+`[tls]` table using the settings above. This file takes precedence over
+`NETOM_CLICKHOUSE_TEST_ENDPOINT`. The test account must also be able to create
+and drop test tables in `netom_test`.
+
+```sh
+NETOM_CLICKHOUSE_TEST_CONFIG=./clickhouse-test.toml \
+  cargo test --lib targets::clickhouse::transport -- --ignored
+```
+
 The installed-service driver is `python3 scripts/e2e-clickhouse.py --routes 1000`.
 It requires the [example configuration](clickhouse/example.conf) and
 `netom_test.events`. It supports
 `--feed-only` (prints a run token) and `--verify TOKEN` for outage/restart tests.
+For a ClickHouse endpoint requiring a client certificate, use `--feed-only`
+and query the observations with an mTLS client. The driver's `--tls-cert` and
+`--tls-key` options configure its BMP listener.

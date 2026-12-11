@@ -532,14 +532,11 @@ fn writer(
     }
 }
 
-async fn uploader(spool: Arc<Spool>, config: Config, metrics: Arc<Metrics>) {
-    let transport = match Transport::new(config) {
-        Ok(t) => t,
-        Err(e) => {
-            log::error!("clickhouse-out client: {e}");
-            return;
-        }
-    };
+async fn uploader(
+    spool: Arc<Spool>,
+    transport: Transport,
+    metrics: Arc<Metrics>,
+) {
     let mut checked = false;
     let mut backoff = 1;
     loop {
@@ -595,13 +592,14 @@ impl ClickHouse {
         mut commands: mpsc::Receiver<TargetCommand>,
         waitpoint: WaitPoint,
     ) -> Result<(), Terminated> {
-        let prepared = (|| -> anyhow::Result<Spool> {
-            self.config.validate().map_err(anyhow::Error::msg)?;
-            Spool::open(&self.config.spool_dir, &self.config.binding())
-                .map_err(Into::into)
+        let prepared = (|| -> anyhow::Result<_> {
+            let transport = Transport::new(self.config.clone())?;
+            let spool =
+                Spool::open(&self.config.spool_dir, &self.config.binding())?;
+            Ok((Arc::new(spool), transport))
         })();
-        let spool = match prepared {
-            Ok(s) => Arc::new(s),
+        let (spool, transport) = match prepared {
+            Ok(prepared) => prepared,
             Err(e) => {
                 log::error!(
                     "{}: ClickHouse startup failed: {e:#}",
@@ -651,11 +649,8 @@ impl ClickHouse {
                 result
             })
         };
-        let uploader = tokio::spawn(uploader(
-            spool.clone(),
-            self.config.clone(),
-            metrics,
-        ));
+        let uploader =
+            tokio::spawn(uploader(spool.clone(), transport, metrics));
         for source in self.sources.iter_mut() {
             if let Err(e) = source.connect(receiver.clone(), false).await {
                 log::error!("clickhouse-out link failed: {e:?}");

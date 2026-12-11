@@ -22,7 +22,7 @@ configuration choices; use matching names when connecting components.
 | BGP input | [Initiate BGP sessions](bgp-active-mode.md) |
 | RIB | [Route queries](rib-query-api.md) and [best path selection](best-path-selection.md) |
 | BMP output | [Send a RIB dump followed by live updates](bmp-tcp-out.md) |
-| ClickHouse output | [Store observation history](clickhouse.md) |
+| ClickHouse output | [Store observation history](clickhouse.md) and [configure mutual TLS](clickhouse.md#mutual-tls) |
 
 ## Configure logging and HTTP
 
