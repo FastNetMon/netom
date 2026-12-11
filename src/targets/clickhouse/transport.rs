@@ -1,5 +1,6 @@
 use super::{config::Config, event::COLUMN_NAMES, spool};
-use std::{io, path::PathBuf, time::Duration};
+use anyhow::Context;
+use std::{fs, io, path::PathBuf, time::Duration};
 use tokio_stream::wrappers::ReceiverStream;
 
 pub struct Transport {
@@ -12,23 +13,129 @@ pub struct Transport {
 mod tests {
     use super::*;
     use crate::targets::clickhouse::event::Event;
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use std::sync::Arc;
+
+    #[test]
+    fn invalid_tls_settings_fail_at_startup() {
+        for settings in [
+            "endpoint = 'http://localhost'\n[tls]",
+            "[tls]\ncert_file = 'client.pem'",
+            "[tls]\nkey_file = 'client.key'",
+            "[tls]\ncertificate_auth = true",
+            "password_file = 'pw'\n[tls]\ncert_file = 'c'\nkey_file = 'k'\ncertificate_auth = true",
+        ] {
+            let settings = if settings.starts_with("endpoint") {
+                settings.to_owned()
+            } else {
+                format!("endpoint = 'https://localhost'\n{settings}")
+            };
+            let config: Config = toml::from_str(&settings).unwrap();
+            assert!(config.validate().is_err(), "{settings}");
+        }
+        let ca = tempfile::NamedTempFile::new().unwrap();
+        let mut config: Config =
+            toml::from_str("endpoint = 'https://localhost'\n[tls]").unwrap();
+        config.tls.as_mut().unwrap().ca_file = Some(ca.path().into());
+        assert!(Transport::new(config)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("no certificates"));
+    }
+
+    #[test]
+    fn client_identity_supports_both_clickhouse_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()])
+                .unwrap();
+        let write_pem = |name: &str, label: &str, der: &[u8]| {
+            let path = dir.path().join(name);
+            let data = STANDARD.encode(der);
+            fs::write(
+                &path,
+                format!(
+                    "-----BEGIN {label}-----\n{data}\n-----END {label}-----"
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let cert_file =
+            write_pem("client.pem", "CERTIFICATE", cert.cert.der());
+        let key_file = write_pem(
+            "client.key",
+            "PRIVATE KEY",
+            &cert.key_pair.serialize_der(),
+        );
+        let mut config = Config {
+            endpoint: "https://localhost".into(),
+            username: "writer".into(),
+            ..Default::default()
+        };
+        let binding = config.binding();
+        config.tls = Some(super::super::config::TlsConfig {
+            ca_file: Some(cert_file.clone()),
+            cert_file: Some(cert_file),
+            key_file: Some(key_file),
+            certificate_auth: true,
+        });
+        assert_eq!(config.binding(), binding);
+        let request = Transport::new(config.clone())
+            .unwrap()
+            .request()
+            .build()
+            .unwrap();
+        assert_eq!(
+            request.headers()["X-ClickHouse-SSL-Certificate-Auth"],
+            "on"
+        );
+        assert_eq!(request.headers()["X-ClickHouse-User"], "writer");
+        assert!(!request.headers().contains_key("Authorization"));
+
+        config.tls.as_mut().unwrap().certificate_auth = false;
+        let request = Transport::new(config.clone())
+            .unwrap()
+            .request()
+            .build()
+            .unwrap();
+        assert!(request.headers().contains_key("Authorization"));
+        assert!(!request
+            .headers()
+            .contains_key("X-ClickHouse-SSL-Certificate-Auth"));
+        assert!(!request.headers().contains_key("X-ClickHouse-User"));
+
+        let other = rcgen::KeyPair::generate().unwrap();
+        write_pem("client.key", "PRIVATE KEY", &other.serialize_der());
+        assert!(Transport::new(config).is_err());
+    }
+
+    fn integration_transport() -> (Transport, String) {
+        let settings = match std::env::var_os("NETOM_CLICKHOUSE_TEST_CONFIG") {
+            Some(path) => toml::from_str(&fs::read_to_string(path).unwrap()).unwrap(),
+            None => Config {
+                endpoint: std::env::var("NETOM_CLICKHOUSE_TEST_ENDPOINT")
+                    .expect("set NETOM_CLICKHOUSE_TEST_ENDPOINT or NETOM_CLICKHOUSE_TEST_CONFIG"),
+                ..Default::default()
+            },
+        };
+        let table = format!("test_{}", uuid::Uuid::new_v4().simple());
+        let transport = Transport::new(Config {
+            database: "netom_test".into(),
+            table: table.clone(),
+            ..settings
+        })
+        .unwrap();
+        (transport, table)
+    }
 
     // Run explicitly against an operator-selected test database. Leaves the
     // table intact on failure for inspection; never truncates an existing one.
     #[tokio::test]
-    #[ignore = "requires NETOM_CLICKHOUSE_TEST_ENDPOINT and netom_test database"]
+    #[ignore = "requires a ClickHouse endpoint and netom_test database"]
     async fn real_clickhouse_binary_roundtrip_and_retry() {
-        let endpoint = std::env::var("NETOM_CLICKHOUSE_TEST_ENDPOINT")
-            .expect("test endpoint");
-        let table = format!("test_{}", uuid::Uuid::new_v4().simple());
-        let config = Config {
-            endpoint,
-            database: "netom_test".into(),
-            table: table.clone(),
-            ..Default::default()
-        };
-        let t = Transport::new(config).unwrap();
+        let (t, table) = integration_transport();
         let ddl = include_str!("../../../docs/clickhouse/schema.sql")
             .split("CREATE VIEW")
             .next()
@@ -98,18 +205,9 @@ mod tests {
     // that reset sessions on some equipment, then prove ClickHouse returns
     // every byte and that the operator TLV walk actually finds type 40.
     #[tokio::test]
-    #[ignore = "requires NETOM_CLICKHOUSE_TEST_ENDPOINT and netom_test database"]
+    #[ignore = "requires a ClickHouse endpoint and netom_test database"]
     async fn real_clickhouse_preserves_prefix_sid_attribute() {
-        let endpoint = std::env::var("NETOM_CLICKHOUSE_TEST_ENDPOINT")
-            .expect("test endpoint");
-        let table = format!("test_{}", uuid::Uuid::new_v4().simple());
-        let config = Config {
-            endpoint,
-            database: "netom_test".into(),
-            table: table.clone(),
-            ..Default::default()
-        };
-        let t = Transport::new(config).unwrap();
+        let (t, table) = integration_transport();
         let ddl = include_str!("../../../docs/clickhouse/schema.sql")
             .split("CREATE VIEW")
             .next()
@@ -240,6 +338,7 @@ FROM netom_test.{table} FORMAT TabSeparated"#
 }
 impl Transport {
     pub fn new(config: Config) -> anyhow::Result<Self> {
+        config.validate().map_err(anyhow::Error::msg)?;
         let password = config
             .password_file
             .as_ref()
@@ -248,12 +347,40 @@ impl Transport {
             .unwrap_or_default()
             .trim_end_matches(['\r', '\n'])
             .to_owned();
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(config.request_timeout_seconds))
-            .build()?;
+            .timeout(Duration::from_secs(config.request_timeout_seconds));
+        if let Some(tls) = &config.tls {
+            if let Some(path) = &tls.ca_file {
+                let pem = fs::read(path)
+                    .context("reading ClickHouse tls.ca_file")?;
+                let roots = reqwest::Certificate::from_pem_bundle(&pem)
+                    .context("parsing ClickHouse tls.ca_file")?;
+                anyhow::ensure!(
+                    !roots.is_empty(),
+                    "tls.ca_file contains no certificates"
+                );
+                builder = builder.tls_built_in_root_certs(false);
+                for root in roots {
+                    builder = builder.add_root_certificate(root);
+                }
+            }
+            if let (Some(cert), Some(key)) = (&tls.cert_file, &tls.key_file) {
+                let mut pem = fs::read(cert)
+                    .context("reading ClickHouse tls.cert_file")?;
+                pem.push(b'\n');
+                pem.extend(
+                    fs::read(key)
+                        .context("reading ClickHouse tls.key_file")?,
+                );
+                builder = builder.identity(reqwest::Identity::from_pem(&pem)
+                    .context("parsing ClickHouse client certificate and private key")?);
+            }
+        }
+        let client =
+            builder.build().context("building ClickHouse HTTP client")?;
         Ok(Self {
             client,
             config,
@@ -261,12 +388,24 @@ impl Transport {
         })
     }
     fn request(&self) -> reqwest::RequestBuilder {
-        self.client
+        let request = self
+            .client
             .post(&self.config.endpoint)
-            .basic_auth(&self.config.username, Some(&self.password))
             // A nonempty body forces Content-Length even for URL-only queries.
             // ClickHouse rejects POSTs lacking both length and chunked framing.
-            .body("\n")
+            .body("\n");
+        if self
+            .config
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.certificate_auth)
+        {
+            request
+                .header("X-ClickHouse-SSL-Certificate-Auth", "on")
+                .header("X-ClickHouse-User", &self.config.username)
+        } else {
+            request.basic_auth(&self.config.username, Some(&self.password))
+        }
     }
     async fn response(response: reqwest::Response) -> anyhow::Result<String> {
         let status = response.status();
