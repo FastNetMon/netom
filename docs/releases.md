@@ -16,18 +16,20 @@ includes supported major releases, including security maintenance: 8 through
 
 ## Download a nightly DEB
 
-Each pull request merged into `main` builds DEBs for amd64 and arm64. The
-Debian revision includes the workflow run number and the commit SHA.
-Sign in to GitHub and open [Nightly DEBs](https://github.com/FastNetMon/netom/actions/workflows/nightly-deb.yml).
-Select the successful run for the merge. Under **Artifacts**, download
-`package-deb-amd64` or `package-deb-arm64` and unzip it to get the `.deb`.
+Download the latest tested package for your architecture:
 
-With the GitHub CLI, substitute the run ID from the run's URL and your
-architecture in this command.
+- [Download for amd64 (Intel or AMD)](https://github.com/FastNetMon/netom/releases/download/nightly/netom-nightly-amd64.deb)
+- [Download for arm64 (64-bit ARM)](https://github.com/FastNetMon/netom/releases/download/nightly/netom-nightly-arm64.deb)
+
+On Debian or Ubuntu, this command downloads the package for your machine.
 
 ```sh
-gh run download RUN_ID --repo FastNetMon/netom --name package-deb-amd64
+curl -fLO "https://github.com/FastNetMon/netom/releases/download/nightly/netom-nightly-$(dpkg --print-architecture).deb"
 ```
+
+The links update after a pull request merges into `main` and its packages pass
+installation tests. The [nightly prerelease](https://github.com/FastNetMon/netom/releases/tag/nightly)
+links to the source commit and test run.
 
 ## Build once, test across distributions
 
