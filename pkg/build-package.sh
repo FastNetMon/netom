@@ -16,10 +16,11 @@ test "$(target/release/netom-cli --version)" = "netom-cli $version"
 test "$(target/release/netom-bmpdump --version)" = "netom-bmpdump $version"
 case "$format" in
     deb)
+        revision=${DEB_REVISION:-1}
         mkdir -p target/debian
         printf 'netom (%s) unstable; urgency=medium\n\n  * Release %s\n\n -- FastNetMon Inc <support@fastnetmon.com>  %s\n' \
-            "$version" "$version" "$(date -R)" > target/debian/changelog
-        cargo deb --package netom --locked --no-build --output /out/
+            "$version-$revision" "$version" "$(date -R)" > target/debian/changelog
+        cargo deb --package netom --locked --no-build --deb-revision "$revision" --output /out/
         ;;
     rpm)
         rpm_version=${version/-/\~}
