@@ -12,9 +12,6 @@ on:
         default: true
   workflow_call:
     inputs:
-      deb-revision:
-        type: string
-        default: '1'
       package-format:
         type: string
         default: all
@@ -80,7 +77,6 @@ jobs:
             DISTRO_IMAGE=${{ matrix.image }}
             PACKAGE_FORMAT=${{ matrix.format }}
             NETOM_VERSION=${{ needs.prepare.outputs.version }}
-            DEB_REVISION=${{ inputs.deb-revision || '1' }}
             RUST_VERSION=${{ needs.prepare.outputs.rust_version }}
             CARGO_DEB_VERSION=${{ needs.prepare.outputs.cargo_deb_version }}
           outputs: type=local,dest=dist

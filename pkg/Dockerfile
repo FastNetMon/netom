@@ -20,7 +20,6 @@ RUN if [ "$PACKAGE_FORMAT" = deb ]; then cargo install cargo-deb --locked --vers
 FROM toolchain AS build
 ARG TARGETARCH
 ARG NETOM_VERSION
-ARG DEB_REVISION=1
 WORKDIR /build
 COPY . .
 # Scope compiled objects to the ABI baseline and architecture. Git and registry

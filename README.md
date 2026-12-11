@@ -38,7 +38,6 @@ systems such as FastNetMon.
 
 - [Run your first BMP collector](docs/quickstart.md).
 - [Run Netom as a Linux service](docs/quickstart.md#run-an-installed-package-as-a-service).
-- [Download a nightly DEB](docs/releases.md#download-a-nightly-deb).
 - [Build packages and containers](docs/releases.md#local-builds).
 
 ## Go further
