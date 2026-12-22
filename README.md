@@ -46,6 +46,8 @@ to build or update it.
 
 For DEB/RPM packages, multi-architecture containers, and the release workflow,
 see [Releases](docs/releases.md).
+Download the latest tested nightly DEB for [amd64](https://github.com/FastNetMon/netom/releases/download/nightly/netom-nightly-amd64.deb)
+or [arm64](https://github.com/FastNetMon/netom/releases/download/nightly/netom-nightly-arm64.deb).
 
 > `Netom` is under active development and features are added regularly.
 > The APIs, the configuration and the `Roto` syntax may change between
@@ -56,6 +58,20 @@ see [Releases](docs/releases.md).
 
 For issues with this fork, use the FastNetMon repository and support channels.
 Upstream NLnet Labs community resources may not apply to this fork.
+
+## Offline BMP capture decoder
+
+The additional `netom-bmpdump` tool decodes BMP/BGP/EVPN from PCAP and PCAPNG
+files, with TCP reassembly, readable/colorized output, filters, and JSON.
+It runs without the daemon, Python, TShark, or root privileges.
+
+```sh
+cargo build --locked --release -p netom-bmpdump
+./target/release/netom-bmpdump -r capture.pcapng --evpn -v
+```
+
+It is included in the Netom DEB/RPM packages and runtime images. See the
+[decoder guide](docs/bmpdump.md) for usage and limitations.
 
 ## GOALS
 

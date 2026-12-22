@@ -27,6 +27,11 @@ Released yyyy-mm-dd.
 
 ### New
 
+* Added `netom-bmpdump`, an offline BMP/BGP/EVPN decoder for PCAP and PCAPNG
+  captures, with TCP reassembly, readable/colorized output, filters, and
+  JSON export. The standalone workspace package is included in the
+  DEB/RPM packages and runtime images.
+
 * `bmp-tcp-in` recovers inconsistent peer state after an unmatched Peer Down,
   a possible unnumbered-peer replacement, or the peer-state capacity limit by
   renewing the affected speaker's BMP connection and replaying its snapshot.

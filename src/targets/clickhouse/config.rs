@@ -1,6 +1,15 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TlsConfig {
+    pub ca_file: Option<PathBuf>,
+    pub cert_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
+    pub certificate_auth: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -10,6 +19,7 @@ pub struct Config {
     pub username: String,
     // Read at startup; credentials are never written to the spool manifest.
     pub password_file: Option<PathBuf>,
+    pub tls: Option<TlsConfig>,
     pub collector_id: String,
     pub spool_dir: PathBuf,
     pub spool_bytes: u64,
@@ -30,6 +40,7 @@ impl Default for Config {
             table: "events".into(),
             username: "default".into(),
             password_file: None,
+            tls: None,
             collector_id: String::new(),
             spool_dir: "/var/lib/netom/clickhouse".into(),
             spool_bytes: 32 << 30,
@@ -65,6 +76,27 @@ impl Config {
             || u.password().is_some()
         {
             return Err("endpoint must be an HTTP(S) URL without credentials, query or fragment".into());
+        }
+        if let Some(tls) = &self.tls {
+            if u.scheme() != "https" {
+                return Err(
+                    "ClickHouse tls requires an https endpoint".into()
+                );
+            }
+            if tls.cert_file.is_some() != tls.key_file.is_some() {
+                return Err("tls.cert_file and tls.key_file must be supplied together".into());
+            }
+            if tls.certificate_auth {
+                if tls.cert_file.is_none() || self.password_file.is_some() {
+                    return Err("tls.certificate_auth requires a client certificate and excludes password_file".into());
+                }
+                if self.username.is_empty()
+                    || reqwest::header::HeaderValue::from_str(&self.username)
+                        .is_err()
+                {
+                    return Err("invalid username for ClickHouse certificate authentication".into());
+                }
+            }
         }
         if self.queue_bytes < 2 << 20
             || self.batch_rows == 0
