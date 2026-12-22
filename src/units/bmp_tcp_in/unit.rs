@@ -165,7 +165,7 @@ pub struct BmpTcpIn {
     #[serde(default = "BmpTcpIn::default_forward_raw_updates")]
     pub forward_raw_updates: bool,
 
-    /// Always-on snapshot reconciliation; timing and capacity bounds.
+    /// Per-connection snapshot triggers, timing and peer-state limit.
     #[serde(default)]
     pub reconciliation: super::reconciliation::Config,
 }
@@ -503,7 +503,7 @@ impl BmpTcpInRunner {
                 let register = self.ingress_register.clone();
                 let (stop, stopped) = tokio::sync::oneshot::channel();
                 let mut session = Box::pin(async move {
-                    let final_id = handler
+                    let renewal = handler
                         .run(
                             super::transport::CancellableReader::new(
                                 stream, stopped,
@@ -511,20 +511,16 @@ impl BmpTcpInRunner {
                             addr,
                             ingress_id,
                             register,
-                            states.clone(),
-                            info.clone(),
+                            states,
+                            info,
                         )
                         .await;
-                    states.remove(&final_id);
-                    info.remove(&final_id);
-                    Ok(())
+                    Ok(renewal)
                 });
                 match self.process_until(session.as_mut()).await {
-                    ControlFlow::Continue(Ok(())) => {
-                        if started.elapsed() >= Duration::from_secs(300) {
-                            backoff.reset();
-                        }
-                        retry_delay = backoff.next_delay();
+                    ControlFlow::Continue(Ok(renewal)) => {
+                        retry_delay =
+                            backoff.after_session(started.elapsed(), renewal);
                     }
                     outcome => {
                         let _ = stop.send(());
@@ -842,21 +838,16 @@ impl ConfigAcceptor for BmpTcpInRunner {
         }
 
         crate::tokio::spawn(&child_name, async move {
-            // run() returns the id the connection settled on: the provisional
-            // id, or an existing router's id if the Initiation message
-            // revealed a reconnect. Remove the keys it actually ended up under.
-            let final_ingress_id = router_handler
+            router_handler
                 .run(
                     tcp_stream,
                     client_addr,
                     ingress_id,
                     ingress_register,
-                    router_states.clone(),
-                    router_info.clone(),
+                    router_states,
+                    router_info,
                 )
                 .await;
-            router_states.remove(&final_ingress_id);
-            router_info.remove(&final_ingress_id);
         });
     }
 }
@@ -958,12 +949,233 @@ mod tests {
         (agent, task, states)
     }
 
+    #[tokio::test]
+    async fn replay_survives_previous_session_withdrawal() {
+        use super::super::reconciliation::Reason;
+        use crate::{
+            bgp::encode::{
+                mk_initiation_msg, mk_peer_down_notification_msg,
+                mk_peer_up_notification_msg, mk_per_peer_header,
+                mk_route_monitoring_msg, Announcements, Prefixes,
+            },
+            comms::{AnyDirectUpdate, DirectUpdate},
+            ingress::register::IngressState,
+            payload::Update,
+            roto_runtime::Ctx,
+            units::rib_unit::unit::RibUnitRunner,
+        };
+        use std::str::FromStr;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            sync::{mpsc, Notify},
+        };
+
+        // Hold the old bulk withdrawal until the new snapshot has reached
+        // the RIB. Both sessions use the same exporter and peer identity.
+        #[derive(Debug)]
+        struct SlowRib {
+            inner: RibUnitRunner,
+            waiting: Notify,
+            release: Notify,
+            applied: mpsc::UnboundedSender<IngressId>,
+        }
+
+        impl AnyDirectUpdate for SlowRib {}
+
+        #[async_trait::async_trait]
+        impl DirectUpdate for SlowRib {
+            async fn direct_update(&self, update: Update) {
+                let id = match &update {
+                    Update::Single(p) => Some(p.ingress_id),
+                    Update::Bulk(ps) => ps.first().map(|p| p.ingress_id),
+                    Update::WithdrawBulk(_) => {
+                        self.waiting.notify_one();
+                        self.release.notified().await;
+                        None
+                    }
+                    _ => None,
+                };
+                self.inner.direct_update(update).await;
+                if let Some(id) = id {
+                    self.applied.send(id).unwrap();
+                }
+            }
+        }
+
+        let (mut runner, mut agent) = BmpTcpInRunner::_mock();
+        runner.reconciliation.min_session_secs = 1;
+        let (inner, _rib_agent) = RibUnitRunner::mock("").unwrap();
+        let rib = inner.rib();
+        runner.ingress_register = rib.ingress_register.clone();
+        let (applied, mut routes) = mpsc::unbounded_channel();
+        let target = Arc::new(SlowRib {
+            inner,
+            applied,
+            waiting: Notify::new(),
+            release: Notify::new(),
+        });
+        let mut link = agent.create_link();
+        link.set_direct_update_target(target.clone());
+        runner
+            .gate
+            .process_until(link.connect(false))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let unit_id = runner.ingress_register.register();
+        let connect = |addr| {
+            let (_, handler, id) = runner.prepare_connection(
+                addr,
+                unit_id,
+                None,
+                Arc::new(std::sync::Mutex::new(Ctx::empty())),
+            );
+            let (writer, reader) = tokio::io::duplex(4096);
+            let register = runner.ingress_register.clone();
+            let states = runner.router_states.clone();
+            let info = runner.router_info.clone();
+            let task = tokio::spawn(async move {
+                handler.run(reader, addr, id, register, states, info).await
+            });
+            (writer, task)
+        };
+        let mut peer = mk_per_peer_header("fe80::1", 64512);
+        peer.peer_flags = 0x80;
+        let announced = Announcements::from_str(
+            "e [64512] 192.0.2.10 BLACKHOLE,64512:44 198.51.100.0/24",
+        )
+        .unwrap();
+        let snapshot = [
+            mk_initiation_msg("example", "example"),
+            mk_peer_up_notification_msg(
+                &peer,
+                "fe80::ffff".parse().unwrap(),
+                179,
+                42001,
+                64513,
+                64512,
+                1,
+                2,
+                vec![],
+                false,
+            ),
+            mk_route_monitoring_msg(
+                &peer,
+                &Prefixes::default(),
+                &announced,
+                &[],
+            ),
+        ]
+        .concat();
+
+        timeout(Duration::from_secs(5), async {
+            let (mut first, old) =
+                connect("192.0.2.1:42001".parse().unwrap());
+            first.write_all(&snapshot).await.unwrap();
+            let original = routes.recv().await.unwrap();
+            let mut unknown = mk_per_peer_header("::", 64512);
+            unknown.peer_flags = 0x80;
+            first
+                .write_all(&mk_peer_down_notification_msg(&unknown))
+                .await
+                .unwrap();
+            assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+            target.waiting.notified().await;
+
+            let (mut second, new) =
+                connect("192.0.2.1:42002".parse().unwrap());
+            second.write_all(&snapshot).await.unwrap();
+            let replayed = routes.recv().await.unwrap();
+            target.release.notify_one();
+            assert_eq!(
+                old.await.unwrap(),
+                Some(Reason::MisaddressedPeerDown)
+            );
+            assert_ne!(original, replayed);
+
+            assert!(!new.is_finished());
+            let current = runner.ingress_register.get(replayed).unwrap();
+            assert_eq!(current.state, Some(IngressState::Connected));
+            let visible = rib.iter_all_prefix_records().unwrap();
+            assert_eq!(
+                visible.len(),
+                1,
+                "The old withdrawal hid the replayed route"
+            );
+            assert_eq!(visible[0].meta.len(), 1);
+            assert_eq!(visible[0].meta[0].multi_uniq_id, replayed);
+            assert!(runner
+                .router_states
+                .contains_key(&current.parent_ingress.unwrap()));
+
+            let connected = || {
+                get_testable_metrics_snapshot(&runner.bmp_metrics)
+                    .with_name::<usize>("bmp_num_connected_routers")
+            };
+            assert_eq!(connected(), 1);
+            drop(second);
+            target.release.notify_one();
+            assert_eq!(new.await.unwrap(), None);
+            assert!(rib.iter_all_prefix_records().unwrap().is_empty());
+            assert_eq!(connected(), 0);
+
+            // An ordinary reconnect after teardown may reuse either old
+            // router ID. Its provisional metrics must follow the rebind.
+            let (mut third, rebound) =
+                connect("192.0.2.1:42003".parse().unwrap());
+            third.write_all(&snapshot).await.unwrap();
+            let peer_id = routes.recv().await.unwrap();
+            assert!(peer_id == original || peer_id == replayed);
+            let parent = runner
+                .ingress_register
+                .get(peer_id)
+                .unwrap()
+                .parent_ingress
+                .unwrap()
+                .to_string();
+            let router = ("router", parent.as_str());
+            assert_eq!(connected(), 1);
+            let metrics = get_testable_metrics_snapshot(&runner.bmp_metrics);
+            assert_eq!(
+                metrics.with_label::<usize>("bmp_state_num_up_peers", router),
+                1
+            );
+            let tcp = runner.status_reporter.metrics().unwrap();
+            let tcp = get_testable_metrics_snapshot(&tcp);
+            assert_eq!(
+                tcp.with_label::<usize>(
+                    "bmp_tcp_in_num_bmp_messages_processed",
+                    router
+                ),
+                3,
+                "the Initiation counter must follow the rebind"
+            );
+            drop(third);
+            target.release.notify_one();
+            assert_eq!(rebound.await.unwrap(), None);
+            assert_eq!(connected(), 0);
+            assert!(runner.router_states.is_empty());
+            assert!(runner.router_info.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn active_reconciliation_redials_after_partial_snapshot() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener =
             tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = mk_config_from_toml(&format!("connect = '{}'\nreconciliation = {{ interval_secs = 3, min_session_secs = 1, replay_grace_secs = 1 }}", listener.local_addr().unwrap())).unwrap();
+        let config = mk_config_from_toml(&format!(
+            "connect = '{}'\n\
+             [reconciliation]\n\
+             interval_secs = 3\n\
+             min_session_secs = 1\n\
+             replay_grace_secs = 1",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
         let (agent, task, states) = start_active(config);
         let (mut first, _) =
             timeout(Duration::from_secs(2), listener.accept())

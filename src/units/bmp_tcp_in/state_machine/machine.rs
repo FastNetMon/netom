@@ -98,6 +98,18 @@ use super::{
 //use octseq::Octets;
 use routecore::Octets;
 
+/// Fields shared by policy views of a peer. Callers check the address
+/// separately so a misaddressed notification can be recognised.
+fn same_peer_scope(
+    a: &PerPeerHeader<Bytes>,
+    b: &PerPeerHeader<Bytes>,
+) -> bool {
+    a.peer_type() == b.peer_type()
+        && a.distinguisher() == b.distinguisher()
+        && a.asn() == b.asn()
+        && a.bgp_id() == b.bgp_id()
+}
+
 /// Extract the 8-byte route distinguisher from a parsed BMP per-peer header.
 ///
 /// `PerPeerHeader::distinguisher()` returns a slice that, per RFC 7854 and
@@ -288,9 +300,7 @@ where
 }
 
 impl BmpState {
-    pub(in crate::units::bmp_tcp_in) fn peer_states(
-        &self,
-    ) -> Option<&PeerStates> {
+    fn peer_states(&self) -> Option<&PeerStates> {
         match self {
             Self::Dumping(s) => Some(&s.details.peer_states),
             Self::Updating(s) => Some(&s.details.peer_states),
@@ -307,34 +317,48 @@ impl BmpState {
     pub(in crate::units::bmp_tcp_in) fn reconciliation_reason(
         &self,
         msg: &BmpMsg<Bytes>,
+        detect_replacements: bool,
     ) -> Option<super::super::reconciliation::Reason> {
         use super::super::reconciliation::Reason;
-        let peers = self.peer_states()?;
-        let pph = match msg {
-            BmpMsg::PeerDownNotification(m) => m.per_peer_header(),
-            BmpMsg::PeerUpNotification(m) => m.per_peer_header(),
+        let (pph, reason) = match msg {
+            BmpMsg::PeerDownNotification(m) => {
+                let pph = m.per_peer_header();
+                // Some exporters report :: when the link-local address
+                // disappears. A repeated Down for a policy view is normal.
+                if pph.address()
+                    != IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                {
+                    return None;
+                }
+                (pph, Reason::MisaddressedPeerDown)
+            }
+            BmpMsg::PeerUpNotification(m) if detect_replacements => {
+                let pph = m.per_peer_header();
+                if !matches!(pph.address(), IpAddr::V6(a) if a.is_unicast_link_local())
+                {
+                    return None;
+                }
+                (pph, Reason::PossibleReplacement)
+            }
             _ => return None,
         };
-        let identity = |k: &PerPeerHeader<Bytes>| {
-            k.peer_type() == pph.peer_type()
-                && k.distinguisher() == pph.distinguisher()
-                && k.asn() == pph.asn()
-                && k.bgp_id() == pph.bgp_id()
-        };
-        let exact = peers
-            .0
-            .keys()
-            .any(|k| identity(k) && k.address() == pph.address());
-        match msg {
-            BmpMsg::PeerDownNotification(_) if !exact => Some(Reason::UnmatchedPeerDown),
-            BmpMsg::PeerUpNotification(_) if !exact
-                && matches!(pph.address(), IpAddr::V6(a) if a.is_unicast_link_local())
-                && peers.0.keys().any(|k| identity(k)
-                    && matches!(k.address(), IpAddr::V6(a) if a.is_unicast_link_local())) => {
-                Some(Reason::PossibleReplacement)
+
+        // A matching address in any policy view takes precedence, even
+        // when another parallel peer also shares the same scope.
+        let address = pph.address();
+        let mut candidate = false;
+        for peer in self.peer_states()?.0.keys() {
+            if !same_peer_scope(peer, &pph) {
+                continue;
             }
-            _ => None,
+            let live = peer.address();
+            if live == address {
+                return None;
+            }
+            candidate |=
+                matches!(live, IpAddr::V6(a) if a.is_unicast_link_local());
         }
+        candidate.then_some(reason)
     }
 
     pub fn ingress_id(&self) -> ingress::IngressId {
@@ -2232,11 +2256,8 @@ impl PeerAware for PeerStates {
             .keys()
             .find(|k| {
                 k != &pph
-                    && k.peer_type() == pph.peer_type()
-                    && k.distinguisher() == pph.distinguisher()
                     && k.address() == pph.address()
-                    && k.asn() == pph.asn()
-                    && k.bgp_id() == pph.bgp_id()
+                    && same_peer_scope(k, pph)
             })
             .cloned()
     }
@@ -2270,11 +2291,7 @@ impl PeerAware for PeerStates {
             .0
             .iter()
             .filter(|(k, _v)| {
-                k.peer_type() == pph.peer_type()
-                    && k.distinguisher() == pph.distinguisher()
-                    && k.address() == pph.address()
-                    && k.asn() == pph.asn()
-                    && k.bgp_id() == pph.bgp_id()
+                k.address() == pph.address() && same_peer_scope(k, pph)
             })
             .map(|(k, _)| k.clone())
             .collect();

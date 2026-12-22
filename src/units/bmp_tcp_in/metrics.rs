@@ -149,6 +149,12 @@ impl BmpTcpInMetrics {
             .or_insert_with(Default::default)
     }
 
+    pub fn rename_router(&self, old: &Arc<RouterId>, new: Arc<RouterId>) {
+        if let Some(metrics) = self.routers.remove(old) {
+            self.routers.insert(new, metrics);
+        }
+    }
+
     pub fn remove_router(&self, router_id: &Arc<RouterId>) {
         self.routers.remove(router_id);
     }

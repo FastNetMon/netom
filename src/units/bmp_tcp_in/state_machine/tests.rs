@@ -2175,7 +2175,7 @@ fn reconciliation_detects_inconsistency_without_retiring_parallel_peers() {
     let mut post = mk_per_peer_header("fe80::1", 65001);
     post.peer_flags = 0xc0;
     let policy_up = mk_peer_up_notification_msg(&post, false).0;
-    assert_eq!(state.reconciliation_reason(&policy_up), None);
+    assert_eq!(state.reconciliation_reason(&policy_up, true), None);
     state = state
         .process_msg(
             Instant::now(),
@@ -2186,8 +2186,9 @@ fn reconciliation_detects_inconsistency_without_retiring_parallel_peers() {
     let mut replacement = mk_per_peer_header("fe80::2", 65001);
     replacement.peer_flags = 0x80;
     let up = mk_peer_up_notification_msg(&replacement, false).0;
+    assert_eq!(state.reconciliation_reason(&up, false), None);
     assert_eq!(
-        state.reconciliation_reason(&up),
+        state.reconciliation_reason(&up, true),
         Some(Reason::PossibleReplacement)
     );
     // Detection must not disconnect either identity or its policy/path children.
@@ -2195,7 +2196,7 @@ fn reconciliation_detects_inconsistency_without_retiring_parallel_peers() {
         .process_msg(Instant::now(), up.clone(), None)
         .next_state;
     assert_eq!(state.peer_state_count(), 3);
-    assert_eq!(state.reconciliation_reason(&up), None);
+    assert_eq!(state.reconciliation_reason(&up, true), None);
     let peers: Vec<_> = register
         .cloned_info()
         .into_iter()
@@ -2213,11 +2214,17 @@ fn reconciliation_detects_inconsistency_without_retiring_parallel_peers() {
     let mut down = mk_per_peer_header("::", 65001);
     down.peer_flags = 0x80;
     assert_eq!(
-        state.reconciliation_reason(&mk_peer_down_notification_msg(&down)),
-        Some(Reason::UnmatchedPeerDown)
+        state.reconciliation_reason(
+            &mk_peer_down_notification_msg(&down),
+            true
+        ),
+        Some(Reason::MisaddressedPeerDown)
     );
     assert_eq!(
-        state.reconciliation_reason(&mk_peer_down_notification_msg(&post)),
+        state.reconciliation_reason(
+            &mk_peer_down_notification_msg(&post),
+            true
+        ),
         None
     );
     let BmpState::Dumping(inner) = state else {
@@ -2225,8 +2232,11 @@ fn reconciliation_detects_inconsistency_without_retiring_parallel_peers() {
     };
     let state = BmpState::Updating(inner.into());
     assert_eq!(
-        state.reconciliation_reason(&mk_peer_down_notification_msg(&down)),
-        Some(Reason::UnmatchedPeerDown)
+        state.reconciliation_reason(
+            &mk_peer_down_notification_msg(&down),
+            true
+        ),
+        Some(Reason::MisaddressedPeerDown)
     );
     let withdrawn = state.disconnect_into_register(&register);
     let ids: std::collections::HashSet<_> =
@@ -2242,7 +2252,7 @@ fn reconciliation_detects_inconsistency_without_retiring_parallel_peers() {
             None,
         )
         .next_state;
-    assert_eq!(fresh.reconciliation_reason(&up), None);
+    assert_eq!(fresh.reconciliation_reason(&up, true), None);
 }
 
 #[test]
@@ -2278,11 +2288,100 @@ fn reconciliation_does_not_conflate_peer_scopes() {
         }
         assert_eq!(
             state.reconciliation_reason(
-                &mk_peer_up_notification_msg(&next, false).0
+                &mk_peer_up_notification_msg(&next, false).0,
+                true
             ),
             None,
-            "case {case}"
+            "Peer Up case {case}"
         );
+        if case != 4 {
+            next.peer_address = "::".parse().unwrap();
+        }
+        assert_eq!(
+            state.reconciliation_reason(
+                &mk_peer_down_notification_msg(&next),
+                false
+            ),
+            None,
+            "Peer Down case {case}"
+        );
+    }
+}
+
+#[test]
+fn reconciliation_requires_unmatched_v6_zero_and_live_link_local() {
+    use crate::units::bmp_tcp_in::reconciliation::Reason;
+    let mut state = mk_test_processor()
+        .process_msg(
+            Instant::now(),
+            mk_initiation_msg(TEST_ROUTER_SYS_NAME, TEST_ROUTER_SYS_DESC),
+            None,
+        )
+        .next_state;
+    let mut zero = mk_per_peer_header("::", 65001);
+    zero.peer_flags = 0xc0; // A different policy view still matches.
+    let down = mk_peer_down_notification_msg(&zero);
+    assert_eq!(state.reconciliation_reason(&down, false), None);
+    for (address, expected) in [
+        ("2001:db8::1", None),
+        ("fe80::1", Some(Reason::MisaddressedPeerDown)),
+        ("::", None),
+    ] {
+        let mut peer = mk_per_peer_header(address, 65001);
+        peer.peer_flags = 0x80;
+        state = state
+            .process_msg(
+                Instant::now(),
+                mk_peer_up_notification_msg(&peer, false).0,
+                None,
+            )
+            .next_state;
+        assert_eq!(
+            state.reconciliation_reason(&down, false),
+            expected,
+            "{address}"
+        );
+        let v4 = mk_per_peer_header("0.0.0.0", 65001);
+        assert_eq!(
+            state.reconciliation_reason(
+                &mk_peer_down_notification_msg(&v4),
+                true
+            ),
+            None
+        );
+    }
+}
+
+#[test]
+fn reconciliation_ignores_duplicate_policy_withdrawals() {
+    let mut state = mk_test_processor()
+        .process_msg(
+            Instant::now(),
+            mk_initiation_msg(TEST_ROUTER_SYS_NAME, TEST_ROUTER_SYS_DESC),
+            None,
+        )
+        .next_state;
+    let mut pre = mk_per_peer_header("fe80::1", 65001);
+    pre.peer_flags = 0x80;
+    let mut post = mk_per_peer_header("fe80::1", 65001);
+    post.peer_flags = 0xc0;
+    let mut parallel = mk_per_peer_header("fe80::2", 65001);
+    parallel.peer_flags = 0x80;
+    for pph in [&pre, &post, &parallel] {
+        state = state
+            .process_msg(
+                Instant::now(),
+                mk_peer_up_notification_msg(pph, false).0,
+                None,
+            )
+            .next_state;
+    }
+    assert_eq!(state.peer_state_count(), 3);
+    for pph in [&pre, &post] {
+        let down = mk_peer_down_notification_msg(pph);
+        assert_eq!(state.reconciliation_reason(&down, true), None);
+        state = state.process_msg(Instant::now(), down, None).next_state;
+        assert_eq!(state.peer_state_count(), 1);
     }
 }
 

@@ -11,6 +11,7 @@ use tokio::time::Instant;
 pub struct Config {
     pub interval_secs: u64,
     pub min_session_secs: u64,
+    pub detect_replacements: bool,
     pub replay_grace_secs: u64,
     pub max_peer_states: usize,
 }
@@ -21,6 +22,7 @@ impl Default for Config {
             // Zero disables periodic renewal; anomaly/capacity recovery stays active.
             interval_secs: 0,
             min_session_secs: 60,
+            detect_replacements: false,
             replay_grace_secs: 5 * 60,
             max_peer_states: 65_536,
         }
@@ -32,6 +34,7 @@ impl Default for Config {
 struct ConfigValues {
     interval_secs: u64,
     min_session_secs: u64,
+    detect_replacements: bool,
     replay_grace_secs: u64,
     max_peer_states: usize,
 }
@@ -42,6 +45,7 @@ impl Default for ConfigValues {
         Self {
             interval_secs: c.interval_secs,
             min_session_secs: c.min_session_secs,
+            detect_replacements: c.detect_replacements,
             replay_grace_secs: c.replay_grace_secs,
             max_peer_states: c.max_peer_states,
         }
@@ -51,19 +55,30 @@ impl Default for ConfigValues {
 impl TryFrom<ConfigValues> for Config {
     type Error = &'static str;
     fn try_from(c: ConfigValues) -> Result<Self, Self::Error> {
-        if c.min_session_secs == 0
-            || c.min_session_secs > c.replay_grace_secs
-            || c.replay_grace_secs >= 7 * 24 * 60 * 60
-            || (c.interval_secs != 0
-                && c.replay_grace_secs >= c.interval_secs)
-            || c.interval_secs > 7 * 24 * 60 * 60
-            || c.max_peer_states == 0
+        const WEEK: u64 = 7 * 24 * 60 * 60;
+        if c.min_session_secs == 0 || c.min_session_secs > c.replay_grace_secs
         {
-            return Err("BMP reconciliation requires 0 < min_session_secs <= replay_grace_secs < 604800, max_peer_states > 0, and interval_secs = 0 (periodic renewal disabled) or replay_grace_secs < interval_secs <= 604800");
+            return Err("BMP reconciliation requires 0 < min_session_secs <= replay_grace_secs");
+        }
+        if c.replay_grace_secs >= WEEK {
+            return Err(
+                "BMP reconciliation requires replay_grace_secs < 604800",
+            );
+        }
+        if c.interval_secs != 0
+            && (c.replay_grace_secs >= c.interval_secs
+                || c.interval_secs > WEEK)
+        {
+            return Err("BMP reconciliation requires interval_secs = 0 or \
+                        replay_grace_secs < interval_secs <= 604800");
+        }
+        if c.max_peer_states == 0 {
+            return Err("BMP reconciliation requires max_peer_states > 0");
         }
         Ok(Self {
             interval_secs: c.interval_secs,
             min_session_secs: c.min_session_secs,
+            detect_replacements: c.detect_replacements,
             replay_grace_secs: c.replay_grace_secs,
             max_peer_states: c.max_peer_states,
         })
@@ -73,7 +88,7 @@ impl TryFrom<ConfigValues> for Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     Periodic,
-    UnmatchedPeerDown,
+    MisaddressedPeerDown,
     PossibleReplacement,
     PeerStateLimit,
 }
@@ -82,7 +97,9 @@ impl std::fmt::Display for Reason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Periodic => "periodic snapshot renewal",
-            Self::UnmatchedPeerDown => "unmatched Peer Down",
+            Self::MisaddressedPeerDown => {
+                "unmatched Peer Down for :: with a live link-local peer"
+            }
             Self::PossibleReplacement => {
                 "possible unnumbered peer replacement"
             }
@@ -112,6 +129,15 @@ impl Reconciliation {
         }
     }
 
+    /// BMP has no end marker for the whole snapshot. Even after startup a
+    /// new address can be a parallel session, so this heuristic is opt-in.
+    pub fn detect_replacements(&self, now: Instant) -> bool {
+        self.config.detect_replacements
+            && now
+                >= self.started
+                    + Duration::from_secs(self.config.replay_grace_secs)
+    }
+
     pub fn observe(
         &mut self,
         now: Instant,
@@ -125,16 +151,6 @@ impl Reconciliation {
             return;
         }
         let Some(reason) = reason else { return };
-        if reason == Reason::PossibleReplacement
-            && now
-                < self.started
-                    + Duration::from_secs(self.config.replay_grace_secs)
-        {
-            // Peer Ups during startup can be legitimate parallel sessions.
-            // There is no global end-of-snapshot marker in BMP. Do not use
-            // one peer's EOR as proof all peers have been enumerated.
-            return;
-        }
         let deadline = now.max(
             self.started + Duration::from_secs(self.config.min_session_secs),
         );
@@ -147,6 +163,7 @@ impl Reconciliation {
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
+
     pub fn reason(&self) -> Reason {
         self.reason
     }
@@ -160,6 +177,7 @@ mod tests {
         Config {
             interval_secs: 100,
             min_session_secs: 5,
+            detect_replacements: true,
             replay_grace_secs: 10,
             max_peer_states: 8,
         }
@@ -172,25 +190,14 @@ mod tests {
         p.observe(now + Duration::from_secs(30 * 86400), None, 1);
         assert_eq!(p.deadline(), None);
 
-        for reason in [Reason::UnmatchedPeerDown, Reason::PossibleReplacement]
-        {
-            let mut p = Reconciliation::new(Config::default(), now, 0);
-            if reason == Reason::PossibleReplacement {
-                p.observe(now, Some(reason), 2);
-                assert_eq!(p.deadline(), None, "startup peers must coexist");
-            }
-            let observed = now + Duration::from_secs(300);
-            p.observe(observed, Some(reason), 2);
-            assert_eq!(p.deadline(), Some(observed));
-            assert_eq!(p.reason(), reason);
-        }
+        assert!(!p.detect_replacements(now + Duration::from_secs(30 * 86400)));
 
         let mut p = Reconciliation::new(Config::default(), now, 0);
-        p.observe(now, Some(Reason::UnmatchedPeerDown), 1);
+        p.observe(now, Some(Reason::MisaddressedPeerDown), 1);
         assert_eq!(p.deadline(), Some(now + Duration::from_secs(60)));
         p.observe(
             now + Duration::from_secs(1),
-            Some(Reason::UnmatchedPeerDown),
+            Some(Reason::MisaddressedPeerDown),
             1,
         );
         assert_eq!(p.deadline(), Some(now + Duration::from_secs(60)));
@@ -202,40 +209,27 @@ mod tests {
     #[test]
     fn startup_parallel_peers_do_not_cause_a_reconnect_loop() {
         let now = Instant::now();
-        // Repeat the same authoritative replay over successive connections.
-        for generation in 0..3 {
-            let start = now + Duration::from_secs(generation * 100);
-            let mut p = Reconciliation::new(config(), start, 0);
-            p.observe(
-                start + Duration::from_secs(1),
-                Some(Reason::PossibleReplacement),
-                2,
-            );
-            p.observe(
-                start + Duration::from_secs(9),
-                Some(Reason::PossibleReplacement),
-                3,
-            );
-            assert_eq!(p.deadline(), Some(start + Duration::from_secs(100)));
-            assert_eq!(p.reason(), Reason::Periodic);
-        }
+        let p = Reconciliation::new(config(), now, 0);
+        assert!(!p.detect_replacements(now));
+        assert!(!p.detect_replacements(now + Duration::from_secs(9)));
+        assert!(p.detect_replacements(now + Duration::from_secs(10)));
     }
 
     #[test]
     fn anomalies_coalesce_without_postponing_recovery() {
         let now = Instant::now();
         let mut p = Reconciliation::new(config(), now, 0);
-        p.observe(now, Some(Reason::UnmatchedPeerDown), 1);
+        p.observe(now, Some(Reason::MisaddressedPeerDown), 1);
         assert_eq!(p.deadline(), Some(now + Duration::from_secs(5)));
         for second in 1..5 {
             p.observe(
                 now + Duration::from_secs(second),
-                Some(Reason::UnmatchedPeerDown),
+                Some(Reason::MisaddressedPeerDown),
                 1,
             );
             assert_eq!(p.deadline(), Some(now + Duration::from_secs(5)));
         }
-        assert_eq!(p.reason(), Reason::UnmatchedPeerDown);
+        assert_eq!(p.reason(), Reason::MisaddressedPeerDown);
     }
 
     #[test]
@@ -269,6 +263,12 @@ mod tests {
         }
         let defaults: Wrapper = toml::from_str("[reconciliation]").unwrap();
         assert_eq!(defaults.reconciliation.interval_secs, 0);
+        assert!(!defaults.reconciliation.detect_replacements);
+        let opt_in: Wrapper =
+            toml::from_str("[reconciliation]\ndetect_replacements = true")
+                .unwrap();
+        assert!(opt_in.reconciliation.detect_replacements);
+        assert_eq!(opt_in.reconciliation.interval_secs, 0);
         for fields in [
             "interval_secs = 0",
             "interval_secs = 21600",
@@ -285,6 +285,7 @@ mod tests {
             "replay_grace_secs = 0",
             "max_peer_states = 0",
             "enabled = false",
+            "detect_replacements = 1",
             "min_session_secs = 301",
             "replay_grace_secs = 604800",
             "interval_secs = 300",

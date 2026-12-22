@@ -250,8 +250,8 @@ impl<T: AsyncRead + Unpin> AsyncRead for CancellableReader<T> {
     }
 }
 
-/// Flapping sessions retain exponential backoff. Only five healthy minutes
-/// reset it; a server accepting and immediately closing cannot cause a spin.
+/// Flapping sessions retain exponential backoff. Planned renewals and
+/// sessions lasting at least five minutes reset the delay.
 #[derive(Default)]
 pub struct Backoff(u64);
 impl Backoff {
@@ -263,6 +263,24 @@ impl Backoff {
         };
         Duration::from_secs(self.0)
     }
+
+    pub fn after_session(
+        &mut self,
+        elapsed: Duration,
+        renewal: Option<super::reconciliation::Reason>,
+    ) -> Duration {
+        if renewal == Some(super::reconciliation::Reason::Periodic) {
+            // Keep the normal minimum pause without counting a planned
+            // renewal as a failed attempt.
+            self.reset();
+            return Duration::from_secs(1);
+        }
+        if elapsed >= Duration::from_secs(300) {
+            self.reset();
+        }
+        self.next_delay()
+    }
+
     pub fn reset(&mut self) {
         self.0 = 0;
     }
@@ -293,6 +311,31 @@ mod tests {
         ] {
             assert!(endpoint_host(endpoint).is_err(), "{endpoint}");
         }
+    }
+
+    #[test]
+    fn only_planned_renewals_reset_backoff_for_short_sessions() {
+        use super::super::reconciliation::Reason;
+        let mut retry = Backoff::default();
+        let short = Duration::from_secs(3);
+        for (reason, seconds) in [
+            (None, 1),
+            (Some(Reason::PeerStateLimit), 2),
+            (Some(Reason::MisaddressedPeerDown), 4),
+            (Some(Reason::PossibleReplacement), 8),
+            (Some(Reason::Periodic), 1),
+            (Some(Reason::Periodic), 1),
+            (None, 1),
+            (None, 2),
+        ] {
+            assert_eq!(retry.after_session(short, reason).as_secs(), seconds);
+        }
+        assert_eq!(
+            retry
+                .after_session(Duration::from_secs(300), None)
+                .as_secs(),
+            1
+        );
     }
 
     #[test]

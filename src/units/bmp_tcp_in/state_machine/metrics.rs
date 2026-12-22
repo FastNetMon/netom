@@ -124,6 +124,12 @@ impl BmpStateMachineMetrics {
         })
     }
 
+    pub fn rename_router(&self, old: &Arc<RouterId>, new: Arc<RouterId>) {
+        if let Some(metrics) = self.routers.remove(old) {
+            self.routers.insert(new, metrics);
+        }
+    }
+
     pub fn remove_router_metrics(&self, router_id: &Arc<RouterId>) {
         self.routers.remove(router_id);
     }
