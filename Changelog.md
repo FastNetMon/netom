@@ -32,6 +32,14 @@ Released yyyy-mm-dd.
   JSON export. The standalone workspace package is included in the
   DEB/RPM packages and runtime images.
 
+* `bmp-tcp-in` now requests a fresh BMP snapshot when a Peer Down for `::`
+  has no exact match and a live link-local peer shares its ASN, BGP ID,
+  peer type and distinguisher (issue #11). Ordinary policy-view withdrawals
+  leave other peers connected. The collector also renews at the peer-state
+  limit. Replacement detection and periodic renewal are opt-in. Recovery
+  temporarily withdraws the affected speaker's routes until replay completes.
+  See [BMP input](docs/bmp-tcp-in.md).
+
 * `netom-cli show ip bgp detail` (and `show ipv6 bgp detail`) prints every
   attribute of each path: peer and AS, how it was learned (ingress, BMP,
   pre/post-policy, ADD-PATH path id), status and RPKI, origin, AS path,

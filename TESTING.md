@@ -96,3 +96,53 @@ daemon. For the optional `netom-bmp-evpn.pcapng` reference-capture regression
 NETOM_BMPDUMP_TEST_CAPTURE=/path/to/netom-bmp-evpn.pcapng \
   cargo test --locked -p netom-bmpdump supplied_capture_regression
 ```
+
+## BMP reconciliation simulations
+
+`python3 scripts/bmp-peer-churn.py` builds and runs isolated real daemons, then
+acts as a BMP exporter over loopback TCP. No FRR, containers, external data, or
+third-party Python packages are required. It exercises the automatic recovery
+for [issue #11](https://github.com/FastNetMon/netom/issues/11).
+
+```sh
+python3 scripts/bmp-peer-churn.py --binary target/debug/netom
+python3 scripts/bmp-peer-churn.py --binary target/debug/netom --cycles 20
+```
+
+The exporter keeps an independent list of actually established peers. After a
+collector-initiated disconnect, it reconnects and replays only those peers and
+their routes, including End-of-RIB. Retired identities are not replayed.
+
+The driver runs ten scenarios by default. Select one with `--scenario NAME`.
+
+| Scenario | What the test checks |
+| --- | --- |
+| `healthy` | An idle peer stays connected with periodic renewal off. |
+| `matching` | A correctly addressed Peer Down cleans up just that peer. |
+| `mismatched` | Peer Down for `::` triggers recovery even during initial replay. |
+| `policy` | Separate Peer Downs for pre- and post-policy views leave an unrelated peer connected. |
+| `late` | A parallel link-local peer arriving after the grace period stays connected by default. |
+| `missing` | With replacement detection enabled, an address change without Peer Down triggers replay. |
+| `parallel` | With replacement detection enabled, startup peers coexist. A late addition causes one refresh and all three peers survive replay. |
+| `silent` | Periodic renewal removes a vanished peer after an empty replay. |
+| `partial` | The periodic deadline also interrupts an incomplete frame. |
+| `limit` | Reaching the peer-state cap during startup causes an immediate refresh. |
+
+Only `missing` and `parallel` enable `detect_replacements`. Only `silent` and
+`partial` enable `interval_secs`. The test shortens the timers and garbage
+collection intervals. Each replay must restore an active route for every
+connected peer. The driver compares route owners from the RIB API with the
+ingress register, checks router and peer gauges, waits for obsolete records
+to be reclaimed, and verifies final disconnect cleanup.
+
+Run the Rust regressions with loopback access.
+
+```sh
+cargo test --locked --lib units::bmp_tcp_in
+```
+
+These include a delayed withdrawal racing a new snapshot, policy and
+ADD-PATH cleanup, identity matching, idle and partial reads, retry delays,
+and router metrics across reconnects. See
+[automatic reconciliation](docs/bmp-tcp-in.md#automatic-reconciliation-and-stale-peer-retention)
+for defaults and replay costs.

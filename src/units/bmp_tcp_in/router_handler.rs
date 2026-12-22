@@ -40,6 +40,7 @@ use crate::{
 };
 
 use super::io::FatalError;
+use super::reconciliation::{Reason, Reconciliation};
 use super::state_machine::{
     BmpState, BmpStateIdx, BmpStateMachineMetrics, MessageType,
 };
@@ -72,6 +73,7 @@ pub struct RouterHandler {
     /// (see the unit's `forward_raw_updates` config). Captured at connection
     /// accept.
     forward_raw_updates: bool,
+    reconciliation: super::reconciliation::Config,
 }
 
 impl RouterHandler {
@@ -90,6 +92,7 @@ impl RouterHandler {
         ingress_register: Arc<ingress::Register>,
         ignore_post_policy_routes: bool,
         forward_raw_updates: bool,
+        reconciliation: super::reconciliation::Config,
     ) -> Self {
         Self {
             gate,
@@ -106,6 +109,7 @@ impl RouterHandler {
             ingress_register,
             ignore_post_policy_routes,
             forward_raw_updates,
+            reconciliation,
         }
     }
 
@@ -153,6 +157,7 @@ impl RouterHandler {
             ingress_register: Default::default(),
             ignore_post_policy_routes: false,
             forward_raw_updates: false,
+            reconciliation: Default::default(),
         };
 
         (mock, gate_agent, parent_gate)
@@ -167,14 +172,13 @@ impl RouterHandler {
         ingress_register: Arc<ingress::Register>,
         // The per-connection maps, so we can re-key them if the Initiation
         // message reveals this is a reconnect of a known router (see
-        // read_from_router). Returns the final ingress id (the provisional
-        // one, or the existing one we rebound to) so the caller cleans up the
-        // right keys.
+        // read_from_router). The handler also removes its final keys before
+        // releasing the router ID for reuse.
         router_states: Arc<FrimMap<IngressId, Arc<Mutex<Option<BmpState>>>>>,
         router_info: Arc<FrimMap<IngressId, Arc<RouterInfo>>>,
         // we need access to the ingress Register to register new IDs, for
         // every peer / session in the BMP connection
-    ) -> IngressId {
+    ) -> Option<Reason> {
         // BMP collectors only read. Keep the entire transport alive here so
         // plain TCP and TLS share the parser and the same teardown path.
         self.read_from_router(
@@ -196,7 +200,7 @@ impl RouterHandler {
         ingress_register: Arc<ingress::Register>,
         router_states: Arc<FrimMap<IngressId, Arc<Mutex<Option<BmpState>>>>>,
         router_info: Arc<FrimMap<IngressId, Arc<RouterInfo>>>,
-    ) -> IngressId {
+    ) -> Option<Reason> {
         // Whether we've settled this connection's ingress id (after the
         // Initiation message resolves identity / a possible reconnect rebind).
         let mut rebind_resolved = false;
@@ -207,13 +211,27 @@ impl RouterHandler {
         let mut router_id = hash32::FnvHasher::default();
         router_addr.hash(&mut router_id);
 
-        // Ensure that on first use the metrics for the "unknown" router are
-        // correctly initialised.
-        // self.status_reporter.router_id_changed(router_addr);
-
-        loop {
-            // Read the incoming TCP stream, extracting BMP messages.
-            match stream.next().await {
+        // Only this read loop owns the renewal deadline.
+        let mut policy = Reconciliation::new(
+            self.reconciliation,
+            tokio::time::Instant::now(),
+            uuid::Uuid::new_v4().as_u128() as u64,
+        );
+        let renewal = loop {
+            let next = if let Some(deadline) = policy.deadline() {
+                if tokio::time::Instant::now() >= deadline {
+                    break Some(policy.reason());
+                }
+                // Cancelling a partial read is safe: its transport is dropped,
+                // never reused. Anomaly deadlines also interrupt idle reads.
+                match tokio::time::timeout_at(deadline, stream.next()).await {
+                    Ok(next) => next,
+                    Err(_) => break Some(policy.reason()),
+                }
+            } else {
+                stream.next().await
+            };
+            match next {
                 Err(err) => {
                     // There was a problem reading from the BMP stream.
                     let bmp_state_lock = self.state_machine.lock().await;
@@ -227,7 +245,7 @@ impl RouterHandler {
                     if err.is_fatal() {
                         // Break to close our side of the connection and stop
                         // processing this BMP stream.
-                        break;
+                        break None;
                     }
                 }
 
@@ -235,7 +253,7 @@ impl RouterHandler {
                     // The stream consumer exited in response to a Gate
                     // termination message. Break to close our side of the
                     // connection and stop processing this BMP stream.
-                    break;
+                    break None;
                 }
 
                 Ok((Some(msg_buf), status, mut trace_id)) => {
@@ -296,19 +314,16 @@ impl RouterHandler {
                             .process_msg(
                                 received,
                                 router_addr,
-                                //source_id.clone(),
                                 ingress_id,
                                 bmp_msg,
-                                //None,
                                 trace_id,
+                                &mut policy,
                             )
                             .await
                         {
                             self.status_reporter
                                 .router_connection_aborted(&router_id, err);
-                            self.bmp_metrics
-                                .remove_router_metrics(&router_id);
-                            break;
+                            break None;
                         }
 
                         // After the Initiation message the state machine may
@@ -362,32 +377,26 @@ impl RouterHandler {
                     }
                 }
             }
+        };
+        if let Some(reason) = renewal {
+            log::warn!(
+                "Reconciling BMP speaker {router_addr} due to {reason}, \
+                 closing transport for a fresh snapshot"
+            );
         }
 
+        // Close TCP/TLS even if downstream withdrawal processing stalls.
+        // A timed-out partial read already dropped its owned transport.
+        drop(stream);
         let bmp_state_lock = self.state_machine.lock().await;
 
-        self.status_reporter.router_connection_lost(
-            &bmp_state_lock.as_ref().unwrap().router_id(),
-        );
+        let router_id = bmp_state_lock.as_ref().unwrap().router_id();
+        self.status_reporter.router_connection_lost(&router_id);
+        self.bmp_metrics.remove_router_metrics(&router_id);
 
-        ingress_register.update_info(
-            ingress_id,
-            ingress::IngressInfo::new()
-                .with_state(IngressState::Disconnected),
-        );
-
-        // Tear down the per-peer entries this session owns, applying the
-        // same synthesized-vs-non-synthesized policy as machine::peer_down:
-        // synthesized entries are removed from the register (without this,
-        // every BMP session reconnect creates fresh synthesized inPost
-        // entries via the RouteMonitoring fallback in machine.rs and the
-        // old ones leak as Disconnected forever — `find_existing_peer` only
-        // rebinds entries that receive a PeerUp, and synthesized peers
-        // never do); non-synthesized entries are flipped to Disconnected so
-        // the next PeerUp can rebind them. When the state has already moved
-        // to Terminated (graceful TerminationMessage), this is a no-op
-        // because the terminate() handler already ran the same cleanup
-        // before transitioning.
+        // Mark the peer views and path children disconnected while the
+        // router ID is still reserved. A graceful Termination message may
+        // already have done this work.
         let entries: smallvec::SmallVec<
             [(ingress::IngressId, Option<ingress::IngressInfo>); 8],
         > = bmp_state_lock
@@ -420,9 +429,17 @@ impl RouterHandler {
             .update_data(Update::UpstreamStatusChange(new_status))
             .await;
 
-        // The (possibly rebound) id this connection settled on, so the caller
-        // removes the correct keys from router_states / router_info.
-        ingress_id
+        // In listen mode the exporter can reconnect as soon as TCP closes.
+        // Release the parent last. A replay that overlaps teardown must
+        // not reuse the IDs targeted by the pending withdrawal or cleanup.
+        router_states.remove(&ingress_id);
+        router_info.remove(&ingress_id);
+        ingress_register.update_info(
+            ingress_id,
+            ingress::IngressInfo::new()
+                .with_state(IngressState::Disconnected),
+        );
+        renewal
     }
 
     async fn process_msg(
@@ -432,6 +449,7 @@ impl RouterHandler {
         ingress_id: IngressId,
         msg: Message<Bytes>,
         trace_id: Option<u8>,
+        policy: &mut Reconciliation,
     ) -> Result<(), (Arc<RouterId>, String)> {
         let mut bmp_state_lock = self.state_machine.lock().await;
 
@@ -615,7 +633,17 @@ impl RouterHandler {
                 self.status_reporter
                     .message_processed(bmp_state.router_id());
 
+                let now = tokio::time::Instant::now();
+                let reason = bmp_state.reconciliation_reason(
+                    &msg,
+                    policy.detect_replacements(now),
+                );
                 let mut res = bmp_state.process_msg(received, msg, trace_id);
+                policy.observe(
+                    now,
+                    reason,
+                    res.next_state.peer_state_count(),
+                );
 
                 match res.message_type {
                     MessageType::InvalidMessage { .. } => {
@@ -632,11 +660,7 @@ impl RouterHandler {
                         // ID more meaningful, instead of the
                         // UNKNOWN_ROUTER_SYSNAME sysName value we used until
                         // now.
-                        self.check_update_router_id(
-                            addr,
-                            ingress_id, //&source_id,
-                            &mut res.next_state,
-                        );
+                        self.check_update_router_id(&mut res.next_state);
                     }
 
                     MessageType::RoutingUpdate { update, raw } => {
@@ -666,11 +690,7 @@ impl RouterHandler {
                         // initiation phase will result in this type of
                         // message.
                         // LH: is this comment still correct?
-                        self.check_update_router_id(
-                            addr,
-                            ingress_id, //&source_id,
-                            &mut res.next_state,
-                        );
+                        self.check_update_router_id(&mut res.next_state);
                     }
 
                     MessageType::Aborted => {
@@ -678,10 +698,9 @@ impl RouterHandler {
                         // state machine. The issue should already have been
                         // logged so there's nothing more we can do here
                         // except stop processing this BMP stream.
-                        return Err((
-                            res.next_state.router_id(),
-                            "Aborted".to_string(),
-                        ));
+                        let id = res.next_state.router_id();
+                        *bmp_state_lock = Some(res.next_state);
+                        return Err((id, "Aborted".to_string()));
                     }
                 }
                 res.next_state
@@ -697,13 +716,8 @@ impl RouterHandler {
         Ok(())
     }
 
-    fn check_update_router_id(
-        &self,
-        _addr: SocketAddr, // XXX: still useful somehow?
-        ingress_id: IngressId,
-        next_state: &mut BmpState,
-    ) {
-        let new_sys_name = match next_state {
+    fn check_update_router_id(&self, next_state: &mut BmpState) {
+        let new_sys_name = match &*next_state {
             BmpState::Dumping(v) => &v.details.sys_name,
             BmpState::Updating(v) => &v.details.sys_name,
             _ => {
@@ -715,14 +729,15 @@ impl RouterHandler {
         let new_router_id = Arc::new(format_source_id(
             &self.router_id_template.load(),
             new_sys_name,
-            //sources_id,
-            ingress_id,
+            next_state.ingress_id(),
         ));
 
         let old_router_id = next_state.router_id();
         if new_router_id != old_router_id {
-            // Ensure that on first use the metrics for this
-            // new router ID are correctly initialised.
+            // Initiation may have reclaimed an existing ingress. Move both
+            // sets of counters off the provisional ID before the next message.
+            self.bmp_metrics
+                .rename_router(&old_router_id, new_router_id.clone());
             self.status_reporter
                 .router_id_changed(old_router_id, new_router_id.clone());
 
@@ -763,6 +778,80 @@ mod tests {
     const SYS_NAME: &str = "some-sys-name";
     const SYS_DESCR: &str = "some-sys-desc";
     const OTHER_SYS_NAME: &str = "other-sys-name";
+
+    #[tokio::test(start_paused = true)]
+    async fn reconciliation_default_keeps_idle_and_partial_transports_open() {
+        use tokio::io::AsyncWriteExt;
+        for partial in [false, true] {
+            let (runner, _agent, _parent) = RouterHandler::mock();
+            let (mut writer, reader) = tokio::io::duplex(128);
+            if partial {
+                writer.write_all(&[3, 0, 0]).await.unwrap();
+            }
+            let register = Arc::new(ingress::Register::default());
+            let id = register.register();
+            let read = runner.read_from_router(
+                reader,
+                "127.0.0.1:12345".parse().unwrap(),
+                id,
+                register.clone(),
+                Arc::default(),
+                Arc::default(),
+            );
+            tokio::pin!(read);
+            tokio::select! {
+                _ = &mut read => panic!("default must not renew a quiet transport"),
+                _ = tokio::time::sleep(Duration::from_secs(8 * 86400)) => {}
+            }
+            // Ordinary disconnect still ends monitoring with no timer configured.
+            drop(writer);
+            timeout(Duration::from_secs(1), read).await.unwrap();
+            assert_eq!(
+                register.get(id).unwrap().state,
+                Some(IngressState::Disconnected)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconciliation_closes_idle_and_partial_transports() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for partial in [false, true] {
+            let (mut runner, _agent, _parent) = RouterHandler::mock();
+            runner.reconciliation = super::super::reconciliation::Config {
+                interval_secs: 3,
+                min_session_secs: 1,
+                replay_grace_secs: 1,
+                ..Default::default()
+            };
+            let (mut writer, reader) = tokio::io::duplex(128);
+            if partial {
+                writer.write_all(&[3, 0, 0]).await.unwrap();
+            }
+            let register = Arc::new(ingress::Register::default());
+            let id = register.register();
+            let renewal = runner
+                .read_from_router(
+                    reader,
+                    "127.0.0.1:12345".parse().unwrap(),
+                    id,
+                    register.clone(),
+                    Arc::default(),
+                    Arc::default(),
+                )
+                .await;
+            assert_eq!(renewal, Some(Reason::Periodic));
+            assert_eq!(
+                writer.read(&mut [0]).await.unwrap(),
+                0,
+                "transport must close on timer"
+            );
+            assert_eq!(
+                register.get(id).unwrap().state,
+                Some(IngressState::Disconnected)
+            );
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn terminate_on_loss_of_parent_gate() {
@@ -1035,6 +1124,11 @@ mod tests {
                 ingress_id,
                 msg,
                 None,
+                &mut Reconciliation::new(
+                    router_handler.reconciliation,
+                    tokio::time::Instant::now(),
+                    0,
+                ),
             )
             .await
     }
