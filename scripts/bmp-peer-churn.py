@@ -20,6 +20,10 @@ import urllib.error
 import urllib.request
 
 
+PREFIX = '198.51.100.7'
+ROUTES = f'/api/v1/ribs/ipv4unicast/routes/{PREFIX}/32?format=jsonl'
+
+
 def bmp(kind, body):
     return struct.pack("!BIB", 3, len(body) + 6, kind) + body
 
@@ -28,35 +32,39 @@ def bgp(kind, body):
     return b"\xff" * 16 + struct.pack("!HB", len(body) + 19, kind) + body
 
 
-def header(address):
-    # Global instance, IPv6 peer, pre-policy, fixed ASN and BGP identifier.
-    return (bytes([0, 0x80]) + bytes(8)
+def header(address, post_policy=False):
+    # Global instance, IPv6 peer, fixed ASN and BGP identifier.
+    return (bytes([0, 0xc0 if post_policy else 0x80]) + bytes(8)
             + socket.inet_pton(socket.AF_INET6, address)
-            + struct.pack("!I", 65001) + socket.inet_aton("10.0.0.7")
+            + struct.pack("!I", 65001) + socket.inet_aton("192.0.2.7")
             + bytes(8))
 
 
-def peer_up(address):
+def peer_up(address, post_policy=False):
     caps = bytes([1, 4, 0, 1, 0, 1, 65, 4]) + struct.pack("!I", 65001)
     opt = bytes([2, len(caps)]) + caps
     def open_msg(asn, identifier):
         return bgp(1, struct.pack("!BHH", 4, asn, 0)
                    + socket.inet_aton(identifier) + bytes([len(opt)]) + opt)
-    return bmp(3, header(address)
+    return bmp(3, header(address, post_policy)
                + socket.inet_pton(socket.AF_INET6, "fe80::ffff")
                + struct.pack("!HH", 179, 33001)
-               + open_msg(65001, "10.0.0.254")
-               + open_msg(65001, "10.0.0.7"))
+               + open_msg(65001, "192.0.2.254")
+               + open_msg(65001, "192.0.2.7"))
 
 
-def announce(address):
+def announce(address, post_policy=False):
     # One identical IPv4 prefix via every incarnation of the IPv6 peer.
     attrs = bytes([0x40, 1, 1, 0, 0x40, 2, 6, 2, 1])
     attrs += struct.pack("!I", 65001)
-    attrs += bytes([0x40, 3, 4]) + socket.inet_aton("10.0.0.7")
+    attrs += bytes([0x40, 3, 4]) + socket.inet_aton("192.0.2.7")
     update = bgp(2, bytes(2) + struct.pack("!H", len(attrs))
-                 + attrs + bytes([32, 10, 0, 0, 7]))
-    return bmp(0, header(address) + update)
+                 + attrs + bytes([32]) + socket.inet_aton(PREFIX))
+    return bmp(0, header(address, post_policy) + update)
+
+
+def peer_down(address, post_policy=False):
+    return bmp(2, header(address, post_policy) + bytes([4]))
 
 
 def free_port():
@@ -97,9 +105,13 @@ class Exporter:
             self.socket.sendall(peer_up(address) + announce(address))
             # Empty IPv4 UPDATE = End-of-RIB for this peer.
             self.socket.sendall(bmp(0, header(address) + bgp(2, bytes(4))))
-        wait_until(self.snapshot,
-                   lambda s: set(s["addresses"]) == set(self.current),
-                   5, "authoritative replay")
+        wait_until(self.snapshot, self.matches, 5, "authoritative replay")
+
+    def matches(self, state):
+        return (state["routers"] == 1
+                and state["up"] == len(self.current)
+                and state["addresses"] == sorted(self.current)
+                and state["owners"] == state["connected"])
 
     def send(self, data):
         try:
@@ -143,9 +155,12 @@ def simulate(binary, scenario, cycles, grace):
     http_port, bmp_port = free_port(), free_port()
     while bmp_port == http_port:
         bmp_port = free_port()
-    # Only silent/partial recovery opts into periodic renewal. Other scenarios
-    # exercise the production default: anomalies/capacity only.
-    periodic = "interval_secs = 6, " if scenario in {"silent", "partial"} else ""
+    # Each optional recovery mechanism is tested independently.
+    extra = ""
+    if scenario in {"silent", "partial"}:
+        extra = "interval_secs = 6, "
+    elif scenario in {"missing", "parallel"}:
+        extra = "detect_replacements = true, "
     limit = 3 if scenario == "limit" else 65536
     with tempfile.TemporaryDirectory(prefix="netom-peer-churn-") as directory:
         directory = Path(directory)
@@ -154,7 +169,7 @@ def simulate(binary, scenario, cycles, grace):
 [units.bmp-in]
 type = "bmp-tcp-in"
 listen = "127.0.0.1:{bmp_port}"
-reconciliation = {{ {periodic}min_session_secs = 1, replay_grace_secs = 1, max_peer_states = {limit} }}
+reconciliation = {{ {extra}min_session_secs = 1, replay_grace_secs = 1, max_peer_states = {limit} }}
 [units.rib]
 type = "rib"
 sources = ["bmp-in"]
@@ -178,22 +193,34 @@ sources = ["rib"]
             def snapshot():
                 peers = [p for p in json.loads(get("/api/v1/ingresses"))["data"]
                          if p.get("ingress_type") == "bgpViaBmp"]
-                records = None
+                live = [p for p in peers if p.get("state") == "Connected"]
+                # The record gauge includes withdrawn paths until GC. Check
+                # visible routes and their actual owners on every replay.
+                routes = [json.loads(line) for line in get(ROUTES).splitlines()]
+                owners = sorted(r["source"]["ingressId"] for r in routes
+                                if r["status"] == "active")
+                counts = {}
                 for line in get("/metrics").splitlines():
                     name = line.split("{", 1)[0].split(" ", 1)[0]
-                    if name == "netom_rib_unit_num_items_total":
-                        records = (records or 0) + int(float(line.rsplit(" ", 1)[1]))
-                if records is None:
-                    raise RuntimeError("RIB record metric missing")
-                return {"peers": len(peers), "records": records,
-                        "addresses": sorted(p["remote_addr"] for p in peers
-                                            if p.get("state") == "Connected")}
+                    if name in {"netom_rib_unit_num_items_total",
+                                "netom_bmp_num_connected_routers_total",
+                                "netom_bmp_state_num_up_peers_total"}:
+                        counts[name] = counts.get(name, 0) + int(float(line.rsplit(" ", 1)[1]))
+                return {"peers": len(peers),
+                        "records": counts["netom_rib_unit_num_items_total"],
+                        "routers": counts["netom_bmp_num_connected_routers_total"],
+                        "up": counts.get("netom_bmp_state_num_up_peers_total", 0),
+                        "owners": owners,
+                        "connected": sorted(p["id"] for p in live),
+                        "addresses": sorted(p["remote_addr"] for p in live)}
 
             exporter = Exporter(bmp_port, snapshot)
             try:
                 def ready():
                     try:
-                        return bool(get("/metrics"))
+                        # RIB endpoints are registered after the metrics listener.
+                        get(ROUTES)
+                        return True
                     except (OSError, urllib.error.URLError):
                         return False
                 wait_until(ready, bool, 30, "HTTP startup")
@@ -201,32 +228,46 @@ sources = ["rib"]
                 if scenario == "parallel":
                     exporter.current.append("fe80::2")
                 exporter.connect()
-                wait_until(snapshot, lambda s: s["records"] >= len(exporter.current),
-                           5, "initial routes")
                 if scenario == "healthy":
                     exporter.expect_open(7)
                 elif scenario in {"matching", "mismatched", "missing"}:
                     for i in range(1, cycles + 1):
-                        # Move beyond the replay grace before introducing a new
-                        # address. During replay it is deliberately not guessed
-                        # to be a replacement.
-                        if scenario != "matching":
+                        # Only the opt-in heuristic needs the replay grace
+                        # to expire. The :: case must work even during replay.
+                        if scenario == "missing":
                             time.sleep(1.1)
                         old = exporter.current[0]
                         address = str(ipaddress.IPv6Address(int(ipaddress.IPv6Address("fe80::1")) + i))
                         exporter.current = [address]
                         if scenario != "missing":
                             down = old if scenario == "matching" else "::"
-                            exporter.send(bmp(2, header(down) + bytes([4])))
+                            exporter.send(peer_down(down))
                         exporter.send(peer_up(address) + announce(address))
                         if scenario != "matching":
                             exporter.expect_reset()
                             exporter.connect()
                         else:
-                            wait_until(snapshot, lambda s: s["addresses"] == [address],
-                                       5, "matching Peer Down replacement")
+                            wait_until(snapshot, exporter.matches, 5, "matching Peer Down replacement")
                         if i in {1, cycles // 2, cycles}:
                             print(f"{scenario}: replacements={i}, replays={exporter.replays}: {snapshot()}", flush=True)
+                elif scenario == "policy":
+                    # A relay can send one Peer Down per policy view. The
+                    # first already removes both. Keep the other peer live.
+                    old = exporter.current[0]
+                    exporter.send(peer_up(old, True) + announce(old, True)
+                                  + peer_up("fe80::2") + announce("fe80::2"))
+                    exporter.current = [old, old, "fe80::2"]
+                    wait_until(snapshot, exporter.matches, 5, "both policy views")
+                    exporter.send(peer_down(old) + peer_down(old, True))
+                    exporter.current = ["fe80::2"]
+                    wait_until(snapshot, exporter.matches, 5, "unrelated peer")
+                    exporter.expect_open(1.3)
+                elif scenario == "late":
+                    exporter.expect_open(1.3)
+                    exporter.send(peer_up("fe80::2") + announce("fe80::2"))
+                    exporter.current.append("fe80::2")
+                    wait_until(snapshot, exporter.matches, 5, "late parallel peer")
+                    exporter.expect_open(1.3)
                 elif scenario == "parallel":
                     # Startup siblings must coexist without an anomaly reset.
                     exporter.expect_open(1.3)
@@ -251,7 +292,7 @@ sources = ["rib"]
                 expected = len(exporter.current)
                 state = wait_until(snapshot, lambda s: s["peers"] == expected
                                    and s["records"] == expected
-                                   and set(s["addresses"]) == set(exporter.current),
+                                   and exporter.matches(s),
                                    grace, "reclamation after authoritative replay")
                 # The control and parallel case must remain live; no false pass
                 # because the collector disconnected and dropped everything.
@@ -259,7 +300,8 @@ sources = ["rib"]
                     exporter.expect_open(0.2)
                 print(f"{scenario}: PASS, replays={exporter.replays}, after GC: {state}", flush=True)
                 exporter.close()
-                wait_until(snapshot, lambda s: s["peers"] == 0 and s["records"] == 0,
+                wait_until(snapshot, lambda s: s["peers"] == s["records"] == 0
+                           and s["routers"] == s["up"] == 0 and not s["owners"],
                            grace, "final BMP disconnect cleanup")
                 return True
             except Exception:
@@ -283,7 +325,8 @@ def main():
     parser.add_argument("--binary", type=Path, help="existing netom binary; otherwise build release")
     parser.add_argument("--cycles", type=int, default=5, help="peer replacements (default: 5)")
     parser.add_argument("--grace", type=float, default=10, help="GC wait deadline in seconds (minimum: 4)")
-    scenarios = ["healthy", "matching", "mismatched", "missing", "parallel", "silent", "partial", "limit"]
+    scenarios = ["healthy", "matching", "mismatched", "policy", "late",
+                 "missing", "parallel", "silent", "partial", "limit"]
     parser.add_argument("--scenario", choices=["all"] + scenarios, default="all")
     args = parser.parse_args()
     if args.cycles < 1 or not 4 <= args.grace < float("inf"):

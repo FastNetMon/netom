@@ -113,67 +113,36 @@ The exporter keeps an independent list of actually established peers. After a
 collector-initiated disconnect, it reconnects and replays only those peers and
 their routes, including End-of-RIB. Retired identities are not replayed.
 
-Eight scenarios run by default; select one with `--scenario NAME`:
+The driver runs ten scenarios by default. Select one with `--scenario NAME`.
 
-- `healthy`: an idle established peer stays connected with periodic renewal off.
-- `matching`: correctly addressed Peer Down, ordinary cleanup control.
-- `mismatched`: Peer Down with `::`, then a new link-local peer address.
-- `missing`: a new peer address with no preceding Peer Down.
-- `parallel`: legitimate parallel peers coexist in startup; adding another
-  later causes one reconciliation, and all three survive the new snapshot
-  beyond its startup window without another anomaly reset.
-- `silent`: a peer vanishes without any further BMP message; opt-in periodic renewal
-  removes it after the authoritative empty replay.
-- `partial`: the same disappearance with a stalled, incomplete BMP frame.
-- `limit`: startup churn reaches the peer-state cap; reconnect restores the
-  sole actually established peer.
+| Scenario | What the test checks |
+| --- | --- |
+| `healthy` | An idle peer stays connected with periodic renewal off. |
+| `matching` | A correctly addressed Peer Down cleans up just that peer. |
+| `mismatched` | Peer Down for `::` triggers recovery even during initial replay. |
+| `policy` | Separate Peer Downs for pre- and post-policy views leave an unrelated peer connected. |
+| `late` | A parallel link-local peer arriving after the grace period stays connected by default. |
+| `missing` | With replacement detection enabled, an address change without Peer Down triggers replay. |
+| `parallel` | With replacement detection enabled, startup peers coexist. A late addition causes one refresh and all three peers survive replay. |
+| `silent` | Periodic renewal removes a vanished peer after an empty replay. |
+| `partial` | The periodic deadline also interrupts an incomplete frame. |
+| `limit` | Reaching the peer-state cap during startup causes an immediate refresh. |
 
-Only `silent` and `partial` enable a periodic timer. Other scenarios leave
-`interval_secs` unspecified to exercise the production default of no timer.
-The script shortens reconciliation timings in the test configuration and GC
-intervals in the test daemon's environment. It verifies current peer addresses,
-retained peer entries and route records after GC, then checks complete cleanup
-when the exporter closes. The table is constant-size during churn. A timeout,
-missing metric, failed replay, unexpected parallel-session reset, or retained
-state makes the script exit 1; success exits 0. These are object-count checks,
-not RSS thresholds: allocator caching can retain pages after objects are freed.
+Only `missing` and `parallel` enable `detect_replacements`. Only `silent` and
+`partial` enable `interval_secs`. The test shortens the timers and garbage
+collection intervals. Each replay must restore an active route for every
+connected peer. The driver compares route owners from the RIB API with the
+ingress register, checks router and peer gauges, waits for obsolete records
+to be reclaimed, and verifies final disconnect cleanup.
 
-Rust regressions are part of the normal suite:
+Run the Rust regressions with loopback access.
 
 ```sh
-cargo test --lib units::bmp_tcp_in
+cargo test --locked --lib units::bmp_tcp_in
 ```
 
-They cover default transports staying open past eight simulated days,
-deadline coalescing, startup replay, opt-in periodic jitter, capacity,
-configuration validation, peer identity scopes, policy/ADD-PATH teardown,
-idle/partial transport cancellation, and active-connector redial. Live network
-tests require permission to bind loopback sockets.
-
-See [automatic reconciliation](docs/bmp-tcp-in.md#automatic-reconciliation-and-stale-peer-retention)
-for the RFC 7854 references, defaults, and monitoring-gap/replay caveat.
-
-Validation on 2026-10-20 (periodic renewal opt-in):
-
-- `cargo test --locked --lib units::bmp_tcp_in`: 65 passed, 16 ignored.
-- `cargo build --locked --bin netom`: passed with existing deprecation and
-  unused `set_rib` warnings.
-- `python3 scripts/bmp-peer-churn.py --binary target/debug/netom --cycles 20`:
-  all eight scenarios passed. The healthy and matching-Peer-Down scenarios
-  required only their initial snapshot; matching cleanup reclaimed all retired
-  identities without a BMP reconnect. Anomaly and capacity cases recovered with
-  periodic renewal off. Silent and partial cases recovered with it opted in.
-- Changed Rust files passed rustfmt checks; Python syntax and
-  `git diff --check` passed.
-
-Validation on 2026-10-02 (implementation `0ec9bd6`, regressions `a816a12`):
-
-- `cargo test --lib --offline`: 354 passed, 31 ignored, no failures.
-- `cargo build --bin netom --offline`: passed (existing unused `set_rib` warning).
-- `python3 scripts/bmp-peer-churn.py --binary target/debug/netom --cycles 20`:
-  all seven scenarios passed. Each churn scenario ended with one peer and one
-  record after GC; the parallel replay retained all three peers/records; silent
-  and partial-frame recovery reclaimed all obsolete peers/records; capacity
-  recovery restored the one current peer. Every final disconnect cleaned up.
-- Changed Rust files passed rustfmt checks; the Python driver passed syntax
-  compilation; `git diff --check` passed.
+These include a delayed withdrawal racing a new snapshot, policy and
+ADD-PATH cleanup, identity matching, idle and partial reads, retry delays,
+and router metrics across reconnects. See
+[automatic reconciliation](docs/bmp-tcp-in.md#automatic-reconciliation-and-stale-peer-retention)
+for defaults and replay costs.
